@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CerebroCSB — Chat RAG Remoto</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
+  <script src="config.js"></script>
+</head>
+<body>
+  <div id="auth-view" class="auth-screen">
+    <div class="auth-card">
+      <div class="brand">
+        <span class="dot"></span>
+        <h1>CerebroCSB</h1>
+      </div>
+      <p class="muted">Asistente privado conectado a tu Homelab RAG vía Supabase Realtime.</p>
+
+      <form id="login-form">
+        <label>
+          <span>Correo</span>
+          <input type="email" id="login-email" required autocomplete="email" placeholder="tu@correo.com" />
+        </label>
+        <label>
+          <span>Contraseña</span>
+          <input type="password" id="login-password" required autocomplete="current-password" placeholder="••••••••" />
+        </label>
+        <button type="submit" class="btn primary full">Iniciar sesión</button>
+      </form>
+
+      <form id="mfa-form" class="hidden">
+        <label>
+          <span>Código 2FA (Authenticator)</span>
+          <input type="text" id="mfa-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required />
+        </label>
+        <button type="submit" class="btn primary full">Verificar código</button>
+      </form>
+
+      <div id="auth-error" class="error-box hidden"></div>
+
+      <details class="config-details" id="supabase-config-box">
+        <summary>Configurar Supabase URL / Anon Key</summary>
+        <form id="config-form">
+          <label>
+            <span>Supabase URL</span>
+            <input type="url" id="cfg-url" placeholder="https://xxxx.supabase.co" required />
+          </label>
+          <label>
+            <span>Supabase Anon Key</span>
+            <input type="text" id="cfg-anon" placeholder="eyJhbGci..." required />
+          </label>
+          <button type="submit" class="btn secondary full">Guardar en este navegador</button>
+        </form>
+      </details>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="dot" id="rt-dot"></span>
+          <strong>CerebroCSB</strong>
+        </div>
+        <span id="rt-label" class="status-tag">Conectando...</span>
+      </div>
+
+      <button id="new-session-btn" class="btn primary full">+ Nueva conversación</button>
+
+      <div id="sessions-list" class="sessions-list"></div>
+
+      <div class="sidebar-footer">
+        <span id="user-email" class="muted small"></span>
+        <button id="logout-btn" class="btn ghost small">Salir</button>
+      </div>
+    </aside>
+
+    <main class="chat-area">
+      <header class="chat-header">
+        <div>
+          <h2 id="session-title">Nueva conversación</h2>
+          <p class="muted small">Consulta directa a pgvector + Ollama en tu Homelab</p>
+        </div>
+        <button id="clear-session-btn" class="btn ghost small" title="Eliminar conversación actual">Borrar chat</button>
+      </header>
+
+      <div id="messages-list" class="messages-list">
+        <div class="empty-state">
+          <h3>Listo para consultar tu base RAG</h3>
+          <p class="muted">Por defecto las respuestas salen <strong>sintetizadas</strong>; debajo de cada respuesta puedes pedir <strong>más detalles</strong>, ver los chunks exactos o descargar un <code>.md</code>.</p>
+        </div>
+      </div>
+
+      <form id="prompt-form" class="composer">
+        <div class="composer-controls">
+          <div class="mode-switch" role="group" aria-label="Nivel de detalle">
+            <button type="button" class="mode-btn active" data-mode="summary">Sintetizada</button>
+            <button type="button" class="mode-btn" data-mode="detailed">Detallada</button>
+          </div>
+          <span class="muted small">Enter envía · Shift+Enter nueva línea</span>
+        </div>
+        <div class="composer-row">
+          <textarea id="prompt-input" rows="2" placeholder="Escribe tu consulta sobre tus notas y documentos..."></textarea>
+          <button type="submit" id="send-btn" class="btn primary">Enviar</button>
+        </div>
+      </form>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
