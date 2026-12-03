@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CerebroCSB — Chat RAG Remoto</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked@15/marked.min.js"></script>
@@ -70,6 +71,11 @@
 
       <button id="new-session-btn" class="btn primary full">+ Nueva conversación</button>
 
+      <div class="session-tabs" role="tablist" aria-label="Filtro de conversaciones">
+        <button type="button" class="tab-btn active" data-view="active">Activas</button>
+        <button type="button" class="tab-btn" data-view="archived">Archivadas <span id="archived-count" class="count-pill">0</span></button>
+      </div>
+
       <div id="sessions-list" class="sessions-list"></div>
 
       <div class="sidebar-footer">
@@ -81,10 +87,17 @@
     <main class="chat-area">
       <header class="chat-header">
         <div>
-          <h2 id="session-title">Nueva conversación</h2>
+          <div class="chat-title-row">
+            <h2 id="session-title">Nueva conversación</h2>
+            <span id="session-archived-badge" class="status-tag hidden">Archivada</span>
+          </div>
           <p class="muted small">Consulta directa a pgvector + Ollama en tu Homelab</p>
         </div>
-        <button id="clear-session-btn" class="btn ghost small" title="Eliminar conversación actual">Borrar chat</button>
+        <div class="header-actions">
+          <button id="rename-session-btn" class="btn ghost small" title="Cambiar nombre">Renombrar</button>
+          <button id="archive-session-btn" class="btn ghost small" title="Archivar o desarchivar">Archivar</button>
+          <button id="clear-session-btn" class="btn ghost small danger-text" title="Eliminar conversación">Eliminar</button>
+        </div>
       </header>
 
       <div id="messages-list" class="messages-list">

@@ -5,6 +5,8 @@
   let sb = null;
   let currentUser = null;
   let currentSessionId = null;
+  let allSessions = [];
+  let sessionView = "active";
   let currentMode = "summary";
   let messagesChannel = null;
   let mfaFactorId = null;
@@ -121,34 +123,148 @@
     $("mfa-form").classList.remove("hidden");
   }
 
+  function getCurrentSession() {
+    return allSessions.find((s) => s.id === currentSessionId) || null;
+  }
+
+  function updateHeaderSessionControls(session) {
+    const renameBtn = $("rename-session-btn");
+    const archiveBtn = $("archive-session-btn");
+    const deleteBtn = $("clear-session-btn");
+    const badge = $("session-archived-badge");
+
+    if (!session) {
+      $("session-title").textContent = "Sin conversación seleccionada";
+      badge.classList.add("hidden");
+      renameBtn.disabled = true;
+      archiveBtn.disabled = true;
+      deleteBtn.disabled = true;
+      return;
+    }
+
+    $("session-title").textContent = session.title || "Nueva conversación";
+    renameBtn.disabled = false;
+    archiveBtn.disabled = false;
+    deleteBtn.disabled = false;
+
+    if (session.is_archived) {
+      badge.classList.remove("hidden");
+      archiveBtn.textContent = "Desarchivar";
+    } else {
+      badge.classList.add("hidden");
+      archiveBtn.textContent = "Archivar";
+    }
+  }
+
+  function renderSessionsList() {
+    const list = $("sessions-list");
+    list.innerHTML = "";
+
+    const archivedCount = allSessions.filter((s) => s.is_archived).length;
+    $("archived-count").textContent = String(archivedCount);
+
+    const visible = allSessions.filter((s) =>
+      sessionView === "archived" ? Boolean(s.is_archived) : !s.is_archived
+    );
+
+    if (!visible.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted small";
+      empty.style.padding = "8px 6px";
+      empty.textContent =
+        sessionView === "archived"
+          ? "No hay conversaciones archivadas."
+          : "No hay conversaciones activas. Crea una nueva arriba.";
+      list.appendChild(empty);
+      return;
+    }
+
+    for (const s of visible) {
+      const row = document.createElement("div");
+      row.className = `session-row ${s.id === currentSessionId ? "active" : ""}`;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "session-item";
+      btn.textContent = s.title || "Conversación";
+      btn.title = s.title || "Conversación";
+      btn.onclick = () => selectSession(s);
+
+      const actions = document.createElement("div");
+      actions.className = "session-actions";
+
+      const renameBtn = document.createElement("button");
+      renameBtn.type = "button";
+      renameBtn.className = "icon-btn";
+      renameBtn.title = "Cambiar nombre";
+      renameBtn.textContent = "✏️";
+      renameBtn.onclick = (e) => {
+        e.stopPropagation();
+        renameSession(s);
+      };
+
+      const archBtn = document.createElement("button");
+      archBtn.type = "button";
+      archBtn.className = "icon-btn";
+      archBtn.title = s.is_archived ? "Desarchivar" : "Archivar";
+      archBtn.textContent = s.is_archived ? "📤" : "📦";
+      archBtn.onclick = (e) => {
+        e.stopPropagation();
+        toggleArchiveSession(s);
+      };
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "icon-btn danger";
+      delBtn.title = "Eliminar";
+      delBtn.textContent = "🗑️";
+      delBtn.onclick = (e) => {
+        e.stopPropagation();
+        softDeleteSession(s);
+      };
+
+      actions.appendChild(renameBtn);
+      actions.appendChild(archBtn);
+      actions.appendChild(delBtn);
+
+      row.appendChild(btn);
+      row.appendChild(actions);
+      list.appendChild(row);
+    }
+  }
+
   async function loadSessions() {
     const { data, error } = await sb
       .from("sessions")
       .select("*")
+      .is("deleted_at", null)
       .order("updated_at", { ascending: false });
     if (error) {
       console.error(error);
       return;
     }
-    const list = $("sessions-list");
-    list.innerHTML = "";
-    const sessions = data || [];
-    if (!sessions.length) {
+    allSessions = data || [];
+    if (!allSessions.length) {
       await createSession("Consulta inicial");
       return;
     }
-    if (!currentSessionId || !sessions.some((s) => s.id === currentSessionId)) {
-      currentSessionId = sessions[0].id;
+
+    const visible = allSessions.filter((s) =>
+      sessionView === "archived" ? Boolean(s.is_archived) : !s.is_archived
+    );
+
+    if (!currentSessionId || !allSessions.some((s) => s.id === currentSessionId)) {
+      currentSessionId = visible[0] ? visible[0].id : null;
     }
-    for (const s of sessions) {
-      const btn = document.createElement("button");
-      btn.className = `session-item ${s.id === currentSessionId ? "active" : ""}`;
-      btn.textContent = s.title || "Conversación";
-      btn.onclick = () => selectSession(s);
-      list.appendChild(btn);
+
+    renderSessionsList();
+    const active = getCurrentSession();
+    if (active) {
+      await selectSession(active, false);
+    } else {
+      updateHeaderSessionControls(null);
+      renderMessages([]);
     }
-    const active = sessions.find((s) => s.id === currentSessionId);
-    if (active) await selectSession(active, false);
   }
 
   async function createSession(title = "Nueva conversación") {
@@ -161,18 +277,75 @@
       alert(`Error creando sesión: ${error.message}`);
       return null;
     }
+    sessionView = "active";
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === "active");
+    });
     currentSessionId = data.id;
     await loadSessions();
     return data;
   }
 
+  async function renameSession(session) {
+    if (!session) return;
+    const nuevo = prompt("Nuevo nombre de la conversación:", session.title || "");
+    if (nuevo === null) return;
+    const limpio = nuevo.trim();
+    if (!limpio) return;
+
+    const { error } = await sb
+      .from("sessions")
+      .update({ title: limpio, updated_at: new Date().toISOString() })
+      .eq("id", session.id);
+    if (error) {
+      alert(`No se pudo renombrar: ${error.message}`);
+      return;
+    }
+    await loadSessions();
+  }
+
+  async function toggleArchiveSession(session) {
+    if (!session) return;
+    const nextArchived = !session.is_archived;
+    const { error } = await sb
+      .from("sessions")
+      .update({ is_archived: nextArchived, updated_at: new Date().toISOString() })
+      .eq("id", session.id);
+    if (error) {
+      alert(`No se pudo actualizar el archivo: ${error.message}`);
+      return;
+    }
+    if (currentSessionId === session.id) {
+      const remainingSameView = allSessions.find(
+        (s) => s.id !== session.id && Boolean(s.is_archived) === (sessionView === "archived")
+      );
+      currentSessionId = remainingSameView ? remainingSameView.id : null;
+    }
+    await loadSessions();
+  }
+
+  async function softDeleteSession(session) {
+    if (!session) return;
+    if (!confirm(`¿Eliminar "${session.title || "esta conversación"}"?`)) return;
+    const { error } = await sb
+      .from("sessions")
+      .update({ deleted_at: new Date().toISOString() })
+      .eq("id", session.id);
+    if (error) {
+      alert(`No se pudo eliminar: ${error.message}`);
+      return;
+    }
+    if (currentSessionId === session.id) {
+      currentSessionId = null;
+    }
+    await loadSessions();
+  }
+
   async function selectSession(session, reloadList = true) {
     currentSessionId = session.id;
-    $("session-title").textContent = session.title || "Nueva conversación";
+    updateHeaderSessionControls(session);
     if (reloadList) {
-      document.querySelectorAll(".session-item").forEach((el) => {
-        el.classList.toggle("active", el.textContent === session.title);
-      });
+      renderSessionsList();
     }
     await loadMessages();
     subscribeToMessages(session.id);
@@ -323,7 +496,12 @@
 
   async function sendPrompt(promptText, modeOverride = null) {
     const clean = promptText.trim();
-    if (!clean || !currentSessionId) return;
+    if (!clean) return;
+    if (!currentSessionId) {
+      const autoTitle = clean.length > 42 ? `${clean.slice(0, 42)}...` : clean;
+      const created = await createSession(autoTitle);
+      if (!created) return;
+    }
     const mode = modeOverride || currentMode;
 
     $("send-btn").disabled = true;
@@ -398,13 +576,26 @@
     if (title !== null) createSession(title.trim() || "Nueva conversación");
   });
 
-  $("clear-session-btn").addEventListener("click", async () => {
-    if (!currentSessionId) return;
-    if (!confirm("¿Eliminar esta conversación de Supabase?")) return;
-    await sb.from("sessions").delete().eq("id", currentSessionId);
-    currentSessionId = null;
-    await loadSessions();
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      sessionView = btn.dataset.view;
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.view === sessionView);
+      });
+      const firstInView = allSessions.find((s) =>
+        sessionView === "archived" ? Boolean(s.is_archived) : !s.is_archived
+      );
+      if (firstInView) {
+        await selectSession(firstInView, true);
+      } else {
+        renderSessionsList();
+      }
+    });
   });
+
+  $("rename-session-btn").addEventListener("click", () => renameSession(getCurrentSession()));
+  $("archive-session-btn").addEventListener("click", () => toggleArchiveSession(getCurrentSession()));
+  $("clear-session-btn").addEventListener("click", () => softDeleteSession(getCurrentSession()));
 
   document.querySelectorAll(".mode-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
