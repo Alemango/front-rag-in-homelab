@@ -90,6 +90,10 @@
           <div class="chat-title-row">
             <h2 id="session-title">Nueva conversación</h2>
             <span id="session-archived-badge" class="status-tag hidden">Archivada</span>
+            <span id="vpn-bridge-badge" class="vpn-pill offline" title="Estado del script puente VPN">
+              <span class="dot" id="vpn-dot"></span>
+              <span id="vpn-label">VPN SQL: Offline</span>
+            </span>
           </div>
           <p class="muted small">Consulta directa a pgvector + Ollama en tu Homelab</p>
         </div>
@@ -114,6 +118,11 @@
             <div class="mode-switch" role="group" aria-label="Nivel de detalle">
               <button type="button" class="mode-btn active" data-mode="summary">Sintetizada</button>
               <button type="button" class="mode-btn" data-mode="detailed">Detallada</button>
+            </div>
+            <div class="mode-switch sql-switch" role="group" aria-label="Modo de herramientas SQL">
+              <button type="button" class="sql-mode-btn active" data-sql-mode="off" title="La IA usa únicamente tu base RAG (cero consultas SQL)">Solo RAG</button>
+              <button type="button" class="sql-mode-btn" data-sql-mode="auto" title="La IA itera consultas SQL de solo lectura vía puente VPN">RAG + SQL Auto</button>
+              <button type="button" class="sql-mode-btn" data-sql-mode="approve" title="Apruebas cada consulta SQL en pantalla antes de ejecutarse en VPN">RAG + SQL Aprobar</button>
             </div>
             <label class="model-picker" for="model-select">
               <span class="muted small">Modelo</span>

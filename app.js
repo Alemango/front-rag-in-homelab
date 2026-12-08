@@ -21,8 +21,13 @@
   let pendingSummaryDownloadId = null;
   let sessionView = "active";
   let currentMode = "summary";
+  let currentSqlMode = "off";
   let currentModel = DEFAULT_MODEL;
   let messagesChannel = null;
+  let bridgeNodesChannel = null;
+  let bridgePollTimer = null;
+  let activeSqlCallsByMessage = {};
+  let onlineBridgeDbs = [];
   let mfaFactorId = null;
   let mfaChallengeId = null;
 
@@ -164,7 +169,127 @@
     $("user-email").textContent = currentUser.email || currentUser.id;
     $("auth-view").classList.add("hidden");
     $("app-view").classList.remove("hidden");
+    await loadBridgeNodes();
+    subscribeToBridgeNodes();
     await loadSessions();
+  }
+
+  function updateVpnBadge(dbs) {
+    const pill = $("vpn-bridge-badge");
+    const dot = $("vpn-dot");
+    const label = $("vpn-label");
+    if (!pill || !dot || !label) return;
+
+    onlineBridgeDbs = Array.isArray(dbs) ? dbs : [];
+    if (onlineBridgeDbs.length > 0) {
+      pill.classList.remove("offline");
+      pill.classList.add("online");
+      dot.classList.add("online");
+      const aliases = onlineBridgeDbs.map((d) => d.alias).join(", ");
+      label.textContent = `VPN SQL: Online (${aliases})`;
+      pill.title = onlineBridgeDbs
+        .map((d) => `${d.alias} [${d.engine}]: ${d.description || ""}`)
+        .join("\n");
+    } else {
+      pill.classList.remove("online");
+      pill.classList.add("offline");
+      dot.classList.remove("online");
+      label.textContent = "VPN SQL: Offline";
+      pill.title = "Ningún script puente VPN activo en los últimos 60s";
+    }
+  }
+
+  async function loadBridgeNodes() {
+    if (!sb || !currentUser) return;
+    const cutoff = new Date(Date.now() - 60 * 1000).toISOString();
+    const { data, error } = await sb
+      .from("bridge_nodes")
+      .select("node_id,available_dbs,last_seen_at")
+      .gte("last_seen_at", cutoff)
+      .order("last_seen_at", { ascending: false });
+
+    if (error) {
+      // Safe fallback before migration_v1_2_sql_bridge.sql is applied
+      updateVpnBadge([]);
+      return;
+    }
+
+    const seen = new Set();
+    const dbs = [];
+    for (const row of data || []) {
+      const list = Array.isArray(row.available_dbs) ? row.available_dbs : [];
+      for (const item of list) {
+        if (item && item.alias && !seen.has(item.alias)) {
+          seen.add(item.alias);
+          dbs.push(item);
+        }
+      }
+    }
+    updateVpnBadge(dbs);
+  }
+
+  function subscribeToBridgeNodes() {
+    if (!sb) return;
+    if (bridgeNodesChannel) {
+      sb.removeChannel(bridgeNodesChannel);
+      bridgeNodesChannel = null;
+    }
+    if (bridgePollTimer) {
+      clearInterval(bridgePollTimer);
+    }
+    bridgeNodesChannel = sb
+      .channel("vpn-bridge-nodes")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "bridge_nodes" },
+        () => {
+          loadBridgeNodes();
+        }
+      )
+      .subscribe();
+    bridgePollTimer = setInterval(loadBridgeNodes, 25000);
+  }
+
+  async function loadActiveSqlCalls() {
+    if (!sb || !currentSessionId) {
+      activeSqlCallsByMessage = {};
+      return;
+    }
+    const { data, error } = await sb
+      .from("sql_tool_calls")
+      .select("id,message_id,db_alias,tool_name,reason,sql_query,max_rows,status,created_at")
+      .eq("session_id", currentSessionId)
+      .in("status", ["awaiting_approval", "pending", "running"])
+      .order("created_at", { ascending: true });
+
+    if (error) {
+      activeSqlCallsByMessage = {};
+      return;
+    }
+    const grouped = {};
+    for (const row of data || []) {
+      const mid = row.message_id || "__standalone__";
+      if (!grouped[mid]) grouped[mid] = [];
+      grouped[mid].push(row);
+    }
+    activeSqlCallsByMessage = grouped;
+  }
+
+  async function decideSqlCall(callId, approve) {
+    if (!sb) return;
+    const payload = approve
+      ? { status: "pending" }
+      : { status: "rejected", error: "Consulta rechazada manualmente desde el Front Web" };
+    const { error } = await sb
+      .from("sql_tool_calls")
+      .update(payload)
+      .eq("id", callId)
+      .eq("status", "awaiting_approval");
+    if (error) {
+      alert(`No se pudo actualizar la decisión SQL: ${error.message}`);
+      return;
+    }
+    await loadMessages();
   }
 
   async function startMfaChallenge() {
@@ -456,6 +581,7 @@
 
   async function loadMessages() {
     if (!currentSessionId) return;
+    await loadActiveSqlCalls();
     const { data, error } = await sb
       .from("messages")
       .select("*")
@@ -542,17 +668,67 @@
       }
 
       if (row.status === "pending" || row.status === "processing") {
+        const liveStep = String(row.progress_step || "").trim();
         const statusText = isSummaryRow
           ? row.status === "pending"
             ? "En cola (preparando summary de la conversación)..."
             : "Homelab sintetizando conversación en Markdown..."
           : row.status === "pending"
-            ? "En cola (esperando Homelab)..."
-            : "Homelab consultando RAG y generando respuesta...";
+            ? "En cola (esperando Orquestador)..."
+            : liveStep || "Consultando RAG y generando respuesta...";
         const statusSpan = document.createElement("span");
         statusSpan.className = `badge-status ${row.status}`;
         statusSpan.textContent = statusText;
         botBubble.appendChild(statusSpan);
+
+        const activeCalls = activeSqlCallsByMessage[row.id] || [];
+        for (const call of activeCalls) {
+          const card = document.createElement("div");
+          const isApproval = call.status === "awaiting_approval";
+          card.className = `sql-approval-card ${isApproval ? "" : "running"}`;
+
+          const header = document.createElement("div");
+          header.className = "sql-approval-header";
+          const titleStrong = document.createElement("strong");
+          titleStrong.textContent = isApproval
+            ? `Aprobación SQL requerida · Base: ${call.db_alias}`
+            : `Ejecutando en VPN · Base: ${call.db_alias}`;
+          header.appendChild(titleStrong);
+
+          if (call.reason) {
+            const reasonSpan = document.createElement("span");
+            reasonSpan.className = "muted small";
+            reasonSpan.textContent = call.reason;
+            header.appendChild(reasonSpan);
+          }
+          card.appendChild(header);
+
+          const pre = document.createElement("pre");
+          pre.textContent = call.sql_query || "";
+          card.appendChild(pre);
+
+          if (isApproval) {
+            const actions = document.createElement("div");
+            actions.className = "sql-approval-actions";
+
+            const approveBtn = document.createElement("button");
+            approveBtn.type = "button";
+            approveBtn.className = "btn primary small";
+            approveBtn.textContent = "Aprobar y ejecutar en VPN";
+            approveBtn.onclick = () => decideSqlCall(call.id, true);
+
+            const rejectBtn = document.createElement("button");
+            rejectBtn.type = "button";
+            rejectBtn.className = "btn ghost small danger-text";
+            rejectBtn.textContent = "Rechazar query";
+            rejectBtn.onclick = () => decideSqlCall(call.id, false);
+
+            actions.appendChild(approveBtn);
+            actions.appendChild(rejectBtn);
+            card.appendChild(actions);
+          }
+          botBubble.appendChild(card);
+        }
       } else if (row.status === "failed") {
         const errSpan = document.createElement("span");
         errSpan.className = "badge-status failed";
@@ -603,6 +779,13 @@
         };
         meta.appendChild(dlBtn);
 
+        if (!isSummaryRow && row.sql_mode && row.sql_mode !== "off") {
+          const sqlTag = document.createElement("span");
+          sqlTag.className = "sql-mode-tag";
+          sqlTag.textContent = row.sql_mode === "approve" ? "RAG + SQL Aprobado" : "RAG + SQL Auto";
+          meta.appendChild(sqlTag);
+        }
+
         if (!isSummaryRow && modelLabel) {
           const mTag = document.createElement("span");
           mTag.className = "model-tag";
@@ -611,6 +794,31 @@
         }
 
         botBubble.appendChild(meta);
+
+        const sqlTrace = Array.isArray(row.sql_trace) ? row.sql_trace : [];
+        if (sqlTrace.length) {
+          const sqlDetails = document.createElement("details");
+          sqlDetails.className = "sources-box sql-trace-box";
+          const sqlSummary = document.createElement("summary");
+          sqlSummary.textContent = `Consultas SQL ejecutadas vía VPN (${sqlTrace.length} · datos crudos purgados de la nube)`;
+          sqlDetails.appendChild(sqlSummary);
+
+          sqlTrace.forEach((step, idx) => {
+            const card = document.createElement("div");
+            card.className = "source-card";
+            const header = document.createElement("strong");
+            const rowsInfo = step.status === "completed"
+              ? `${step.row_count ?? 0} filas · ${step.duration_ms ?? 0} ms${step.truncated ? " · truncado" : ""}`
+              : `${step.status || "estado"}${step.error ? `: ${step.error}` : ""}`;
+            header.textContent = `#${idx + 1} · ${step.db_alias || "db"} (${rowsInfo})${step.reason ? ` — ${step.reason}` : ""}`;
+            const pre = document.createElement("pre");
+            pre.textContent = step.sql_query || "";
+            card.appendChild(header);
+            card.appendChild(pre);
+            sqlDetails.appendChild(card);
+          });
+          botBubble.appendChild(sqlDetails);
+        }
 
         const sources = Array.isArray(row.sources) ? row.sources : [];
         if (sources.length) {
@@ -663,6 +871,18 @@
           loadMessages();
         }
       )
+      .on(
+        "postgres_changes",
+        {
+          event: "*",
+          schema: "public",
+          table: "sql_tool_calls",
+          filter: `session_id=eq.${sessionId}`,
+        },
+        () => {
+          loadMessages();
+        }
+      )
       .subscribe((status) => {
         if (status === "SUBSCRIBED") {
           setRealtimeStatus("online", "Realtime activo");
@@ -683,17 +903,25 @@
     const mode = modeOverride || currentMode;
 
     $("send-btn").disabled = true;
-    const { error } = await sb.from("messages").insert({
+    const insertPayload = {
       session_id: currentSessionId,
       user_id: currentUser.id,
       prompt: wrapPromptWithModel(clean),
       detail_mode: mode,
       status: "pending",
-    });
+    };
+    if (currentSqlMode !== "off") {
+      insertPayload.sql_mode = currentSqlMode;
+    }
+    const { error } = await sb.from("messages").insert(insertPayload);
     $("send-btn").disabled = false;
 
     if (error) {
-      alert(`No se pudo enviar el prompt: ${error.message}`);
+      const hint =
+        currentSqlMode !== "off" && /sql_mode/i.test(error.message || "")
+          ? "\n\nEjecuta primero homelab/supabase/migration_v1_2_sql_bridge.sql en Supabase SQL Editor."
+          : "";
+      alert(`No se pudo enviar el prompt: ${error.message}${hint}`);
       return;
     }
     $("prompt-input").value = "";
@@ -812,6 +1040,14 @@
       document.querySelectorAll(".mode-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       currentMode = btn.dataset.mode;
+    });
+  });
+
+  document.querySelectorAll(".sql-mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".sql-mode-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentSqlMode = btn.dataset.sqlMode || "off";
     });
   });
 
