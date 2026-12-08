@@ -94,6 +94,7 @@
           <p class="muted small">Consulta directa a pgvector + Ollama en tu Homelab</p>
         </div>
         <div class="header-actions">
+          <button id="summary-session-btn" class="btn secondary small" title="Generar resumen de la conversación y descargarlo en .md">Summary .md</button>
           <button id="rename-session-btn" class="btn ghost small" title="Cambiar nombre">Renombrar</button>
           <button id="archive-session-btn" class="btn ghost small" title="Archivar o desarchivar">Archivar</button>
           <button id="clear-session-btn" class="btn ghost small danger-text" title="Eliminar conversación">Eliminar</button>
@@ -109,9 +110,21 @@
 
       <form id="prompt-form" class="composer">
         <div class="composer-controls">
-          <div class="mode-switch" role="group" aria-label="Nivel de detalle">
-            <button type="button" class="mode-btn active" data-mode="summary">Sintetizada</button>
-            <button type="button" class="mode-btn" data-mode="detailed">Detallada</button>
+          <div class="composer-options">
+            <div class="mode-switch" role="group" aria-label="Nivel de detalle">
+              <button type="button" class="mode-btn active" data-mode="summary">Sintetizada</button>
+              <button type="button" class="mode-btn" data-mode="detailed">Detallada</button>
+            </div>
+            <label class="model-picker" for="model-select">
+              <span class="muted small">Modelo</span>
+              <select id="model-select" aria-label="Modelo Gemini">
+                <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite</option>
+                <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite</option>
+                <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
+                <option value="gemini-3.8-flash" selected>Gemini 3.8 Flash</option>
+                <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
+              </select>
+            </label>
           </div>
           <span class="muted small">Enter envía · Shift+Enter nueva línea</span>
         </div>

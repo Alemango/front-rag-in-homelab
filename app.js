@@ -1,13 +1,27 @@
 (() => {
   const LS_URL = "cerebro_supabase_url";
   const LS_ANON = "cerebro_supabase_anon";
+  const LS_MODEL = "cerebro_gemini_model";
+  const DEFAULT_MODEL = "gemini-3.8-flash";
+  const MODEL_LABELS = {
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+    "gemini-3.6-flash": "Gemini 3.6 Flash",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+  };
+  const SUMMARY_COMMAND_MARKER = "__CEREBRO_SESSION_SUMMARY__";
+  const MODEL_ENVELOPE_RE = /^\[\[model:([a-zA-Z0-9._-]+)\]\]\s*\n?/;
 
   let sb = null;
   let currentUser = null;
   let currentSessionId = null;
   let allSessions = [];
+  let currentMessages = [];
+  let pendingSummaryDownloadId = null;
   let sessionView = "active";
   let currentMode = "summary";
+  let currentModel = DEFAULT_MODEL;
   let messagesChannel = null;
   let mfaFactorId = null;
   let mfaChallengeId = null;
@@ -64,6 +78,53 @@
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+  }
+
+  function slugifyFilename(text) {
+    const normalized = String(text || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 60);
+    return normalized || "conversacion";
+  }
+
+  function buildSummaryFilename(session, isoDate = null) {
+    const slug = slugifyFilename(session ? session.title : "conversacion");
+    const dateObj = isoDate ? new Date(isoDate) : new Date();
+    const safeDate = Number.isNaN(dateObj.getTime()) ? new Date() : dateObj;
+    const datePart = safeDate.toISOString().slice(0, 10);
+    return `${slug}-summary-${datePart}.md`;
+  }
+
+  function parsePromptEnvelope(rawPrompt) {
+    const text = String(rawPrompt || "").trim();
+    const match = MODEL_ENVELOPE_RE.exec(text);
+    if (!match) {
+      return { model: null, cleanPrompt: text };
+    }
+    const candidate = match[1].trim().toLowerCase();
+    const cleanPrompt = text.slice(match[0].length).trim();
+    return {
+      model: Object.prototype.hasOwnProperty.call(MODEL_LABELS, candidate) ? candidate : null,
+      cleanPrompt,
+    };
+  }
+
+  function wrapPromptWithModel(cleanPrompt) {
+    return `[[model:${currentModel}]]\n${cleanPrompt}`;
+  }
+
+  function initModelSelector() {
+    const select = $("model-select");
+    if (!select) return;
+    const saved = (localStorage.getItem(LS_MODEL) || "").trim().toLowerCase();
+    currentModel = Object.prototype.hasOwnProperty.call(MODEL_LABELS, saved)
+      ? saved
+      : DEFAULT_MODEL;
+    select.value = currentModel;
   }
 
   function setRealtimeStatus(state, label) {
@@ -127,6 +188,42 @@
     return allSessions.find((s) => s.id === currentSessionId) || null;
   }
 
+  function getSummaryState() {
+    let hasCompletedTurns = false;
+    let summaryInFlight = false;
+    for (const m of currentMessages) {
+      const { cleanPrompt } = parsePromptEnvelope(m.prompt);
+      if (cleanPrompt === SUMMARY_COMMAND_MARKER) {
+        if (m.status === "pending" || m.status === "processing") {
+          summaryInFlight = true;
+        }
+      } else if (m.status === "completed") {
+        hasCompletedTurns = true;
+      }
+    }
+    return { hasCompletedTurns, summaryInFlight };
+  }
+
+  function updateSummaryButtonState() {
+    const summaryBtn = $("summary-session-btn");
+    if (!summaryBtn) return;
+    const session = getCurrentSession();
+    const { hasCompletedTurns, summaryInFlight } = getSummaryState();
+
+    if (!session || !hasCompletedTurns) {
+      summaryBtn.disabled = true;
+      summaryBtn.textContent = "Summary .md";
+      return;
+    }
+    if (summaryInFlight) {
+      summaryBtn.disabled = true;
+      summaryBtn.textContent = "Generando summary...";
+      return;
+    }
+    summaryBtn.disabled = false;
+    summaryBtn.textContent = "Summary .md";
+  }
+
   function updateHeaderSessionControls(session) {
     const renameBtn = $("rename-session-btn");
     const archiveBtn = $("archive-session-btn");
@@ -139,6 +236,7 @@
       renameBtn.disabled = true;
       archiveBtn.disabled = true;
       deleteBtn.disabled = true;
+      updateSummaryButtonState();
       return;
     }
 
@@ -154,6 +252,7 @@
       badge.classList.add("hidden");
       archiveBtn.textContent = "Archivar";
     }
+    updateSummaryButtonState();
   }
 
   function renderSessionsList() {
@@ -342,6 +441,10 @@
   }
 
   async function selectSession(session, reloadList = true) {
+    if (currentSessionId !== session.id) {
+      pendingSummaryDownloadId = null;
+      currentMessages = [];
+    }
     currentSessionId = session.id;
     updateHeaderSessionControls(session);
     if (reloadList) {
@@ -366,8 +469,34 @@
   }
 
   function renderMessages(rows) {
+    currentMessages = Array.isArray(rows) ? rows : [];
+    updateSummaryButtonState();
+
+    if (pendingSummaryDownloadId) {
+      const readySummary = currentMessages.find(
+        (r) => r.id === pendingSummaryDownloadId && r.status === "completed"
+      );
+      if (readySummary) {
+        pendingSummaryDownloadId = null;
+        downloadMarkdown(
+          buildSummaryFilename(
+            getCurrentSession(),
+            readySummary.completed_at || readySummary.created_at
+          ),
+          readySummary.response || ""
+        );
+      } else {
+        const failedSummary = currentMessages.find(
+          (r) => r.id === pendingSummaryDownloadId && r.status === "failed"
+        );
+        if (failedSummary) {
+          pendingSummaryDownloadId = null;
+        }
+      }
+    }
+
     const box = $("messages-list");
-    if (!rows.length) {
+    if (!currentMessages.length) {
       box.innerHTML = `
         <div class="empty-state">
           <h3>Listo para consultar tu base RAG</h3>
@@ -377,24 +506,61 @@
     }
 
     box.innerHTML = "";
-    for (const row of rows) {
+    for (const row of currentMessages) {
+      const { model: requestedModel, cleanPrompt } = parsePromptEnvelope(row.prompt);
+      const isSummaryRow = cleanPrompt === SUMMARY_COMMAND_MARKER;
+      const modelLabel = requestedModel ? MODEL_LABELS[requestedModel] || requestedModel : null;
       const turn = document.createElement("div");
       turn.className = "turn";
 
-      const userBubble = document.createElement("div");
-      userBubble.className = "bubble-user";
-      userBubble.textContent = row.prompt;
-      turn.appendChild(userBubble);
+      if (!isSummaryRow) {
+        const userBubble = document.createElement("div");
+        userBubble.className = "bubble-user";
+        userBubble.textContent = cleanPrompt;
+        turn.appendChild(userBubble);
+      }
 
       const botBubble = document.createElement("div");
-      botBubble.className = "bubble-assistant";
+      botBubble.className = isSummaryRow
+        ? "bubble-assistant summary-turn-card"
+        : "bubble-assistant";
+
+      if (isSummaryRow) {
+        const cardHeader = document.createElement("div");
+        cardHeader.className = "summary-card-header";
+        const pill = document.createElement("span");
+        pill.className = "summary-pill";
+        pill.textContent = "Summary de conversación (.md)";
+        cardHeader.appendChild(pill);
+        if (modelLabel) {
+          const mTag = document.createElement("span");
+          mTag.className = "model-tag";
+          mTag.textContent = modelLabel;
+          cardHeader.appendChild(mTag);
+        }
+        botBubble.appendChild(cardHeader);
+      }
 
       if (row.status === "pending" || row.status === "processing") {
-        botBubble.innerHTML = `<span class="badge-status ${row.status}">${
-          row.status === "pending" ? "En cola (esperando Homelab)..." : "Homelab consultando RAG y generando respuesta..."
-        }</span>`;
+        const statusText = isSummaryRow
+          ? row.status === "pending"
+            ? "En cola (preparando summary de la conversación)..."
+            : "Homelab sintetizando conversación en Markdown..."
+          : row.status === "pending"
+            ? "En cola (esperando Homelab)..."
+            : "Homelab consultando RAG y generando respuesta...";
+        const statusSpan = document.createElement("span");
+        statusSpan.className = `badge-status ${row.status}`;
+        statusSpan.textContent = statusText;
+        botBubble.appendChild(statusSpan);
       } else if (row.status === "failed") {
-        botBubble.innerHTML = `<span class="badge-status failed">Error</span><p>${escapeHtml(row.error || "Fallo inesperado")}</p>`;
+        const errSpan = document.createElement("span");
+        errSpan.className = "badge-status failed";
+        errSpan.textContent = "Error";
+        const errP = document.createElement("p");
+        errP.textContent = row.error || "Fallo inesperado";
+        botBubble.appendChild(errSpan);
+        botBubble.appendChild(errP);
       } else {
         const mdBody = document.createElement("div");
         mdBody.className = "md-body";
@@ -404,13 +570,13 @@
         const meta = document.createElement("div");
         meta.className = "msg-meta";
 
-        if (row.detail_mode === "summary") {
+        if (!isSummaryRow && row.detail_mode === "summary") {
           const detailBtn = document.createElement("button");
           detailBtn.className = "btn secondary small";
           detailBtn.textContent = "Pedir más detalles";
           detailBtn.onclick = () =>
             sendPrompt(
-              `Amplía con más detalle técnico, reglas de negocio y citas exactas tu respuesta anterior sobre: "${row.prompt.slice(0, 140)}"`,
+              `Amplía con más detalle técnico, reglas de negocio y citas exactas tu respuesta anterior sobre: "${cleanPrompt.slice(0, 140)}"`,
               "detailed"
             );
           meta.appendChild(detailBtn);
@@ -427,10 +593,22 @@
         meta.appendChild(copyBtn);
 
         const dlBtn = document.createElement("button");
-        dlBtn.className = "btn ghost small";
-        dlBtn.textContent = "Descargar .md";
-        dlBtn.onclick = () => downloadMarkdown(`respuesta-${row.id.slice(0, 8)}.md`, row.response || "");
+        dlBtn.className = isSummaryRow ? "btn secondary small" : "btn ghost small";
+        dlBtn.textContent = isSummaryRow ? "Descargar summary .md" : "Descargar .md";
+        dlBtn.onclick = () => {
+          const filename = isSummaryRow
+            ? buildSummaryFilename(getCurrentSession(), row.completed_at || row.created_at)
+            : `respuesta-${row.id.slice(0, 8)}.md`;
+          downloadMarkdown(filename, row.response || "");
+        };
         meta.appendChild(dlBtn);
+
+        if (!isSummaryRow && modelLabel) {
+          const mTag = document.createElement("span");
+          mTag.className = "model-tag";
+          mTag.textContent = modelLabel;
+          meta.appendChild(mTag);
+        }
 
         botBubble.appendChild(meta);
 
@@ -508,7 +686,7 @@
     const { error } = await sb.from("messages").insert({
       session_id: currentSessionId,
       user_id: currentUser.id,
-      prompt: clean,
+      prompt: wrapPromptWithModel(clean),
       detail_mode: mode,
       status: "pending",
     });
@@ -519,6 +697,37 @@
       return;
     }
     $("prompt-input").value = "";
+    await loadMessages();
+  }
+
+  async function requestSessionSummary() {
+    if (!currentSessionId) return;
+    const { hasCompletedTurns, summaryInFlight } = getSummaryState();
+    if (!hasCompletedTurns || summaryInFlight) return;
+
+    const btn = $("summary-session-btn");
+    btn.disabled = true;
+    btn.textContent = "Generando summary...";
+
+    const { data, error } = await sb
+      .from("messages")
+      .insert({
+        session_id: currentSessionId,
+        user_id: currentUser.id,
+        prompt: wrapPromptWithModel(SUMMARY_COMMAND_MARKER),
+        detail_mode: "detailed",
+        status: "pending",
+      })
+      .select("id")
+      .single();
+
+    if (error) {
+      updateSummaryButtonState();
+      alert(`No se pudo solicitar el summary: ${error.message}`);
+      return;
+    }
+
+    pendingSummaryDownloadId = data ? data.id : null;
     await loadMessages();
   }
 
@@ -593,6 +802,7 @@
     });
   });
 
+  $("summary-session-btn").addEventListener("click", requestSessionSummary);
   $("rename-session-btn").addEventListener("click", () => renameSession(getCurrentSession()));
   $("archive-session-btn").addEventListener("click", () => toggleArchiveSession(getCurrentSession()));
   $("clear-session-btn").addEventListener("click", () => softDeleteSession(getCurrentSession()));
@@ -603,6 +813,12 @@
       btn.classList.add("active");
       currentMode = btn.dataset.mode;
     });
+  });
+
+  $("model-select").addEventListener("change", (e) => {
+    const val = String(e.target.value || "").trim().toLowerCase();
+    currentModel = Object.prototype.hasOwnProperty.call(MODEL_LABELS, val) ? val : DEFAULT_MODEL;
+    localStorage.setItem(LS_MODEL, currentModel);
   });
 
   $("prompt-form").addEventListener("submit", (e) => {
@@ -622,6 +838,7 @@
   });
 
   (async () => {
+    initModelSelector();
     if (await initClient()) await checkSessionAndEnter();
   })();
 })();
