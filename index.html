@@ -135,14 +135,22 @@
               </select>
             </label>
           </div>
-          <span class="muted small">Enter envía · Shift+Enter nueva línea</span>
+          <span class="muted small">Enter envía · Shift+Enter nueva línea · Pega o arrastra imágenes</span>
         </div>
+        <div id="attachments-preview" class="attachments-preview hidden" aria-live="polite"></div>
         <div class="composer-row">
+          <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden />
+          <button type="button" id="attach-btn" class="btn ghost attach-btn" title="Adjuntar imágenes (también puedes pegar con Ctrl/Cmd+V o arrastrar)" aria-label="Adjuntar imágenes">📎</button>
           <textarea id="prompt-input" rows="2" placeholder="Escribe tu consulta sobre tus notas y documentos..."></textarea>
           <button type="submit" id="send-btn" class="btn primary">Enviar</button>
         </div>
       </form>
     </main>
+  </div>
+
+  <div id="img-lightbox" class="img-lightbox hidden" role="dialog" aria-modal="true" aria-label="Vista ampliada de imagen">
+    <button type="button" id="lightbox-close-btn" class="btn ghost lightbox-close" aria-label="Cerrar">×</button>
+    <img id="lightbox-img" src="" alt="" />
   </div>
 
   <script src="app.js"></script>

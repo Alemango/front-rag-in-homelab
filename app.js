@@ -11,6 +11,19 @@
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
   };
   const SUMMARY_COMMAND_MARKER = "__CEREBRO_SESSION_SUMMARY__";
+  const DEFAULT_IMAGE_ONLY_PROMPT = "Analiza la(s) imagen(es) adjunta(s).";
+  const ATTACHMENTS_BUCKET = "chat-attachments";
+  const MAX_IMAGES_PER_MESSAGE = 4;
+  const MAX_IMAGE_DIM = 1600;
+  const PNG_PASSTHROUGH_BYTES = 1200 * 1024;
+  const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+  const ALLOWED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+  const MIME_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+  };
   const MODEL_ENVELOPE_RE = /^\[\[model:([a-zA-Z0-9._-]+)\]\]\s*\n?/;
 
   let sb = null;
@@ -28,6 +41,8 @@
   let bridgePollTimer = null;
   let activeSqlCallsByMessage = {};
   let onlineBridgeDbs = [];
+  let pendingAttachments = [];
+  const signedUrlCache = new Map();
   let mfaFactorId = null;
   let mfaChallengeId = null;
 
@@ -120,6 +135,287 @@
 
   function wrapPromptWithModel(cleanPrompt) {
     return `[[model:${currentModel}]]\n${cleanPrompt}`;
+  }
+
+  function formatBytes(bytes) {
+    const num = Number(bytes || 0);
+    if (num < 1024) return `${num} B`;
+    if (num < 1024 * 1024) return `${(num / 1024).toFixed(0)} KB`;
+    return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function makeAttachmentId() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  }
+
+  function loadImageElement(file) {
+    return new Promise((resolve, reject) => {
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        resolve(img);
+      };
+      img.onerror = (err) => {
+        URL.revokeObjectURL(objUrl);
+        reject(err);
+      };
+      img.src = objUrl;
+    });
+  }
+
+  function canvasToBlob(canvas, mimeType, quality) {
+    return new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+    });
+  }
+
+  async function compressImageFile(file) {
+    const origType = (file.type || "").toLowerCase();
+    if (origType === "image/gif") {
+      if (file.size > MAX_IMAGE_BYTES) {
+        throw new Error(`El GIF "${file.name}" supera el límite de 5 MB.`);
+      }
+      return {
+        blob: file,
+        mimeType: origType,
+        size: file.size,
+        name: file.name || "imagen.gif",
+      };
+    }
+
+    const img = await loadImageElement(file);
+    const maxSide = Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height);
+
+    // Keep sharp PNG screenshots as-is when already within dimensions and reasonable size.
+    if (
+      origType === "image/png" &&
+      maxSide <= MAX_IMAGE_DIM &&
+      file.size <= PNG_PASSTHROUGH_BYTES
+    ) {
+      return {
+        blob: file,
+        mimeType: "image/png",
+        size: file.size,
+        name: file.name || "captura.png",
+      };
+    }
+
+    if (maxSide <= MAX_IMAGE_DIM && file.size <= PNG_PASSTHROUGH_BYTES && ALLOWED_IMAGE_TYPES.has(origType)) {
+      return {
+        blob: file,
+        mimeType: origType,
+        size: file.size,
+        name: file.name || `imagen.${MIME_EXTENSIONS[origType] || "png"}`,
+      };
+    }
+
+    const scale = maxSide > MAX_IMAGE_DIM ? MAX_IMAGE_DIM / maxSide : 1;
+    const width = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+    const height = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, width, height);
+
+    let targetMime = "image/webp";
+    let blob = await canvasToBlob(canvas, targetMime, 0.85);
+    if (!blob || blob.type !== "image/webp") {
+      targetMime = "image/jpeg";
+      blob = await canvasToBlob(canvas, targetMime, 0.85);
+    }
+    if (blob && blob.size > MAX_IMAGE_BYTES) {
+      blob = await canvasToBlob(canvas, "image/jpeg", 0.72);
+      targetMime = "image/jpeg";
+    }
+    if (!blob || blob.size > MAX_IMAGE_BYTES) {
+      throw new Error(`No se pudo comprimir "${file.name}" por debajo de 5 MB.`);
+    }
+
+    const baseName = (file.name || "imagen").replace(/\.[^.]+$/, "") || "imagen";
+    return {
+      blob,
+      mimeType: targetMime,
+      size: blob.size,
+      name: `${baseName}.${MIME_EXTENSIONS[targetMime] || "webp"}`,
+    };
+  }
+
+  function renderPendingAttachments() {
+    const strip = $("attachments-preview");
+    if (!strip) return;
+    if (!pendingAttachments.length) {
+      strip.innerHTML = "";
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+    strip.innerHTML = "";
+
+    for (const att of pendingAttachments) {
+      const chip = document.createElement("div");
+      chip.className = "attachment-chip";
+
+      const img = document.createElement("img");
+      img.src = att.previewUrl;
+      img.alt = att.name;
+
+      const meta = document.createElement("div");
+      meta.className = "attachment-chip-meta";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "attachment-chip-name";
+      nameSpan.textContent = att.name;
+      nameSpan.title = att.name;
+      const sizeSpan = document.createElement("span");
+      sizeSpan.className = "attachment-chip-size";
+      sizeSpan.textContent = formatBytes(att.size);
+      meta.appendChild(nameSpan);
+      meta.appendChild(sizeSpan);
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "attachment-chip-remove";
+      rmBtn.title = "Quitar imagen";
+      rmBtn.textContent = "×";
+      rmBtn.onclick = () => removePendingAttachment(att.id);
+
+      chip.appendChild(img);
+      chip.appendChild(meta);
+      chip.appendChild(rmBtn);
+      strip.appendChild(chip);
+    }
+  }
+
+  function removePendingAttachment(attId) {
+    const idx = pendingAttachments.findIndex((a) => a.id === attId);
+    if (idx === -1) return;
+    URL.revokeObjectURL(pendingAttachments[idx].previewUrl);
+    pendingAttachments.splice(idx, 1);
+    renderPendingAttachments();
+  }
+
+  function clearPendingAttachments() {
+    for (const att of pendingAttachments) {
+      URL.revokeObjectURL(att.previewUrl);
+    }
+    pendingAttachments = [];
+    renderPendingAttachments();
+  }
+
+  async function addImageFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+    if (!files.length) return;
+
+    for (const file of files) {
+      if (pendingAttachments.length >= MAX_IMAGES_PER_MESSAGE) {
+        alert(`Máximo ${MAX_IMAGES_PER_MESSAGE} imágenes por mensaje.`);
+        break;
+      }
+      if (!ALLOWED_IMAGE_TYPES.has((file.type || "").toLowerCase())) {
+        alert(`Formato no soportado (${file.type || "desconocido"}). Usa PNG, JPG, WEBP o GIF.`);
+        continue;
+      }
+      try {
+        const processed = await compressImageFile(file);
+        pendingAttachments.push({
+          id: makeAttachmentId(),
+          blob: processed.blob,
+          name: processed.name,
+          mimeType: processed.mimeType,
+          size: processed.size,
+          previewUrl: URL.createObjectURL(processed.blob),
+        });
+      } catch (err) {
+        alert(err && err.message ? err.message : "No se pudo procesar la imagen.");
+      }
+    }
+    renderPendingAttachments();
+  }
+
+  async function getSignedAttachmentUrl(path) {
+    if (!sb || !path) return null;
+    const cached = signedUrlCache.get(path);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.url;
+    }
+    const { data, error } = await sb.storage
+      .from(ATTACHMENTS_BUCKET)
+      .createSignedUrl(path, 3600);
+    if (error || !data || !data.signedUrl) {
+      return null;
+    }
+    signedUrlCache.set(path, {
+      url: data.signedUrl,
+      expiresAt: Date.now() + 50 * 60 * 1000,
+    });
+    return data.signedUrl;
+  }
+
+  function openLightbox(src, altText) {
+    const modal = $("img-lightbox");
+    const img = $("lightbox-img");
+    if (!modal || !img || !src) return;
+    img.src = src;
+    img.alt = altText || "Imagen adjunta";
+    modal.classList.remove("hidden");
+  }
+
+  function closeLightbox() {
+    const modal = $("img-lightbox");
+    const img = $("lightbox-img");
+    if (!modal || !img) return;
+    modal.classList.add("hidden");
+    img.src = "";
+  }
+
+  function renderUserAttachments(container, rawAttachments) {
+    const attachments = Array.isArray(rawAttachments) ? rawAttachments : [];
+    if (!attachments.length) return;
+
+    const wrap = document.createElement("div");
+    wrap.className = "user-attachments";
+
+    for (const att of attachments) {
+      if (!att || typeof att !== "object") continue;
+      const label = att.name || "imagen";
+      if (att.purged === true || !att.path) {
+        const pill = document.createElement("span");
+        pill.className = "msg-attachment-purged";
+        pill.textContent = `📎 ${label} (purgada)`;
+        wrap.appendChild(pill);
+        continue;
+      }
+
+      const placeholder = document.createElement("span");
+      placeholder.className = "msg-attachment-placeholder";
+      placeholder.textContent = `Cargando ${label}...`;
+      wrap.appendChild(placeholder);
+
+      getSignedAttachmentUrl(att.path).then((url) => {
+        if (!url) {
+          placeholder.className = "msg-attachment-purged";
+          placeholder.textContent = `📎 ${label} (no disponible)`;
+          return;
+        }
+        const img = document.createElement("img");
+        img.className = "msg-attachment-thumb";
+        img.src = url;
+        img.alt = label;
+        img.title = `${label} — clic para ampliar`;
+        img.loading = "lazy";
+        img.onclick = () => openLightbox(url, label);
+        placeholder.replaceWith(img);
+      });
+    }
+
+    if (wrap.childNodes.length) {
+      container.appendChild(wrap);
+    }
   }
 
   function initModelSelector() {
@@ -642,7 +938,12 @@
       if (!isSummaryRow) {
         const userBubble = document.createElement("div");
         userBubble.className = "bubble-user";
-        userBubble.textContent = cleanPrompt;
+        renderUserAttachments(userBubble, row.attachments);
+        if (cleanPrompt) {
+          const textDiv = document.createElement("div");
+          textDiv.textContent = cleanPrompt;
+          userBubble.appendChild(textDiv);
+        }
         turn.appendChild(userBubble);
       }
 
@@ -892,9 +1193,44 @@
       });
   }
 
+  async function uploadPendingAttachments(items) {
+    const uploadedMeta = [];
+    const uploadedPaths = [];
+    for (const att of items) {
+      const ext = MIME_EXTENSIONS[att.mimeType] || "png";
+      const storagePath = `${currentUser.id}/${makeAttachmentId()}.${ext}`;
+      const { error } = await sb.storage
+        .from(ATTACHMENTS_BUCKET)
+        .upload(storagePath, att.blob, {
+          contentType: att.mimeType,
+          upsert: false,
+        });
+      if (error) {
+        if (uploadedPaths.length) {
+          await sb.storage.from(ATTACHMENTS_BUCKET).remove(uploadedPaths);
+        }
+        throw new Error(
+          `No se pudo subir "${att.name}": ${error.message}` +
+            `\n\nVerifica haber ejecutado homelab/supabase/migration_v1_3_image_attachments.sql en Supabase.`
+        );
+      }
+      uploadedPaths.push(storagePath);
+      uploadedMeta.push({
+        path: storagePath,
+        name: att.name,
+        mime_type: att.mimeType,
+        size: att.size,
+      });
+    }
+    return { uploadedMeta, uploadedPaths };
+  }
+
   async function sendPrompt(promptText, modeOverride = null) {
-    const clean = promptText.trim();
-    if (!clean) return;
+    const typed = String(promptText || "").trim();
+    const attachmentsToSend = modeOverride ? [] : pendingAttachments.slice();
+    if (!typed && !attachmentsToSend.length) return;
+    const clean = typed || DEFAULT_IMAGE_ONLY_PROMPT;
+
     if (!currentSessionId) {
       const autoTitle = clean.length > 42 ? `${clean.slice(0, 42)}...` : clean;
       const created = await createSession(autoTitle);
@@ -903,6 +1239,20 @@
     const mode = modeOverride || currentMode;
 
     $("send-btn").disabled = true;
+    let uploadedMeta = [];
+    let uploadedPaths = [];
+    if (attachmentsToSend.length) {
+      try {
+        const res = await uploadPendingAttachments(attachmentsToSend);
+        uploadedMeta = res.uploadedMeta;
+        uploadedPaths = res.uploadedPaths;
+      } catch (uploadErr) {
+        $("send-btn").disabled = false;
+        alert(uploadErr && uploadErr.message ? uploadErr.message : String(uploadErr));
+        return;
+      }
+    }
+
     const insertPayload = {
       session_id: currentSessionId,
       user_id: currentUser.id,
@@ -913,18 +1263,32 @@
     if (currentSqlMode !== "off") {
       insertPayload.sql_mode = currentSqlMode;
     }
+    if (uploadedMeta.length) {
+      insertPayload.attachments = uploadedMeta;
+    }
     const { error } = await sb.from("messages").insert(insertPayload);
     $("send-btn").disabled = false;
 
     if (error) {
-      const hint =
-        currentSqlMode !== "off" && /sql_mode/i.test(error.message || "")
+      if (uploadedPaths.length) {
+        await sb.storage.from(ATTACHMENTS_BUCKET).remove(uploadedPaths);
+      }
+      const msg = error.message || "";
+      const sqlHint =
+        currentSqlMode !== "off" && /sql_mode/i.test(msg)
           ? "\n\nEjecuta primero homelab/supabase/migration_v1_2_sql_bridge.sql en Supabase SQL Editor."
           : "";
-      alert(`No se pudo enviar el prompt: ${error.message}${hint}`);
+      const attachHint =
+        uploadedMeta.length && /attachments/i.test(msg)
+          ? "\n\nEjecuta primero homelab/supabase/migration_v1_3_image_attachments.sql en Supabase SQL Editor."
+          : "";
+      alert(`No se pudo enviar el prompt: ${msg}${sqlHint}${attachHint}`);
       return;
     }
     $("prompt-input").value = "";
+    if (attachmentsToSend.length) {
+      clearPendingAttachments();
+    }
     await loadMessages();
   }
 
@@ -1060,6 +1424,60 @@
   $("prompt-form").addEventListener("submit", (e) => {
     e.preventDefault();
     sendPrompt($("prompt-input").value);
+  });
+
+  $("attach-btn").addEventListener("click", () => {
+    $("image-input").click();
+  });
+
+  $("image-input").addEventListener("change", async (e) => {
+    const input = e.target;
+    if (input.files && input.files.length) {
+      await addImageFiles(input.files);
+    }
+    input.value = "";
+  });
+
+  $("prompt-input").addEventListener("paste", async (e) => {
+    const items = e.clipboardData ? Array.from(e.clipboardData.items || []) : [];
+    const imageFiles = items
+      .filter((item) => item.kind === "file" && item.type && item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    if (imageFiles.length) {
+      e.preventDefault();
+      await addImageFiles(imageFiles);
+    }
+  });
+
+  const composerEl = $("prompt-form");
+  composerEl.addEventListener("dragover", (e) => {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+      e.preventDefault();
+      composerEl.classList.add("drag-over");
+    }
+  });
+  composerEl.addEventListener("dragleave", (e) => {
+    if (!composerEl.contains(e.relatedTarget)) {
+      composerEl.classList.remove("drag-over");
+    }
+  });
+  composerEl.addEventListener("drop", async (e) => {
+    composerEl.classList.remove("drag-over");
+    const files = e.dataTransfer ? Array.from(e.dataTransfer.files || []) : [];
+    const images = files.filter((f) => f.type && f.type.startsWith("image/"));
+    if (images.length) {
+      e.preventDefault();
+      await addImageFiles(images);
+    }
+  });
+
+  $("lightbox-close-btn").addEventListener("click", closeLightbox);
+  $("img-lightbox").addEventListener("click", (e) => {
+    if (e.target === $("img-lightbox")) closeLightbox();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeLightbox();
   });
 
   $("prompt-input").addEventListener("keydown", (e) => {
