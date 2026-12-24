@@ -9,6 +9,7 @@
     "gemini-3.6-flash": "Gemini 3.6 Flash",
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-helium": "Gemini Helium",
   };
   const SUMMARY_COMMAND_MARKER = "__CEREBRO_SESSION_SUMMARY__";
   const DEFAULT_IMAGE_ONLY_PROMPT = "Analiza la(s) imagen(es) adjunta(s).";
@@ -1038,6 +1039,13 @@
         errP.textContent = row.error || "Fallo inesperado";
         botBubble.appendChild(errSpan);
         botBubble.appendChild(errP);
+        const lastStep = String(row.progress_step || "").trim();
+        if (lastStep) {
+          const stepP = document.createElement("p");
+          stepP.className = "muted small";
+          stepP.textContent = `Último paso: ${lastStep}`;
+          botBubble.appendChild(stepP);
+        }
       } else {
         const mdBody = document.createElement("div");
         mdBody.className = "md-body";
